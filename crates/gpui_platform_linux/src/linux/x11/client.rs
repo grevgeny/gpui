@@ -2858,6 +2858,103 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires Xvfb, run by linux-window-smoke.sh x11"]
+    fn consecutive_releases_reach_the_window() -> anyhow::Result<()> {
+        let event_loop = calloop::EventLoop::try_new()?;
+        let (common, _main, _power) = LinuxCommon::new(event_loop.get_signal());
+        let connection = X11Connection::attach(
+            event_loop.handle(),
+            Rc::new(RefCell::new(common)),
+            &GraphicalEnvironment::detect(),
+        )?;
+        let client: &X11Client = &connection;
+        let window = client.open_window(
+            gpui::WindowHandle::<gpui::Empty>::new(1.into()).into(),
+            WindowParams {
+                window_bounds: gpui::WindowBounds::Windowed(Bounds::new(
+                    Point::default(),
+                    gpui::size(px(320.), px(240.)),
+                )),
+                titlebar: None,
+                kind: gpui::WindowKind::Normal,
+                is_movable: true,
+                app_owns_titlebar_drag: false,
+                is_resizable: true,
+                is_minimizable: true,
+                focus: false,
+                show: false,
+                icon: None,
+                display_id: None,
+                app_id: None,
+                window_min_size: None,
+            },
+        )?;
+        let raw_window_handle::RawWindowHandle::Xcb(handle) = window.window_handle()?.as_raw()
+        else {
+            anyhow::bail!("expected an XCB window");
+        };
+        let id = handle.window.get();
+        let xcb = client.0.borrow().xcb_connection.clone();
+        let delivered = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let delivered = delivered.clone();
+            move |input| {
+                let mut keys = delivered.borrow_mut();
+                if let PlatformInput::KeyUp(event) = input {
+                    keys.push(format!("up {}", event.keystroke.key));
+                } else if let PlatformInput::KeyDown(event) = input {
+                    keys.push(format!("down {}", event.keystroke.key));
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        use xproto::{KEY_PRESS_EVENT as PRESS, KEY_RELEASE_EVENT as RELEASE};
+        let dispatch = |events: &[(u8, u8)]| -> anyhow::Result<Vec<String>> {
+            for &(response_type, detail) in events {
+                xcb.send_event(
+                    false,
+                    id,
+                    EventMask::NO_EVENT,
+                    xproto::KeyPressEvent {
+                        response_type,
+                        event: id,
+                        detail,
+                        time: 100,
+                        same_screen: true,
+                        ..Default::default()
+                    },
+                )?;
+            }
+            // Wait for the server to queue the entire batch before polling.
+            xcb.sync()?;
+            client.process_x11_events(&xcb)?;
+            Ok(delivered.take())
+        };
+
+        // Keycodes in Xvfb's default keymap.
+        let (a, b) = (38, 56);
+        assert_eq!(
+            dispatch(&[(PRESS, a), (PRESS, b), (RELEASE, a), (RELEASE, b)])?,
+            ["down a", "down b", "up a", "up b"]
+        );
+
+        // Auto-repeat replaces only B's first release with another press.
+        assert_eq!(
+            dispatch(&[
+                (PRESS, a),
+                (PRESS, b),
+                (RELEASE, a),
+                (RELEASE, b),
+                (PRESS, b),
+                (RELEASE, b)
+            ])?,
+            ["down a", "down b", "up a", "down b", "up b"]
+        );
+        Ok(())
+    }
+
     fn key_event(detail: u8) -> xproto::KeyPressEvent {
         xproto::KeyPressEvent {
             detail,

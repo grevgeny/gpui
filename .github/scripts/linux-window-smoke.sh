@@ -31,8 +31,13 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+x11_input_test=(
+    cargo test --locked -p gpui_platform_linux --no-default-features --features x11
+    --lib consecutive_releases_reach_the_window -- --ignored
+)
 if [[ "$1" == x11 && "$OSTYPE" != freebsd* ]]; then
     xvfb-run -a -s '-screen 0 1024x768x24' timeout --kill-after=5s 45s "$smoke"
+    xvfb-run -a -s '-screen 0 1024x768x24' "${x11_input_test[@]}"
     exit
 elif [[ "$1" == x11 ]]; then
     # FreeBSD ships Xvfb without xvfb-run. -displayfd reports the display once it is ready.
@@ -40,6 +45,7 @@ elif [[ "$1" == x11 ]]; then
     compositor_pid=$COPROC_PID
     read -r -t 15 display <&"${COPROC[0]}"
     DISPLAY=":$display" timeout --kill-after=5s 45s "$smoke"
+    DISPLAY=":$display" "${x11_input_test[@]}"
     exit
 fi
 
