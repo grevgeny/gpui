@@ -41,7 +41,7 @@ use std::{
     time::Duration,
 };
 
-use super::ImageCacheProvider;
+use super::{ImageCacheProvider, uniform_list::UniformChildBounds};
 
 #[cfg(feature = "stacker")]
 type StackSafe<T> = stacksafe::StackSafe<T>;
@@ -396,7 +396,7 @@ impl Interactivity {
     }
 
     /// The former name of [`Interactivity::on_scroll`].
-    #[deprecated(note = "renamed to `on_scroll`")]
+    #[deprecated(since = "0.3.0", note = "renamed to `on_scroll`")]
     pub fn on_scroll_wheel(
         &mut self,
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
@@ -1093,7 +1093,7 @@ pub trait InteractiveElement: Sized {
     }
 
     /// The former name of [`InteractiveElement::on_scroll`].
-    #[deprecated(note = "renamed to `on_scroll`")]
+    #[deprecated(since = "0.3.0", note = "renamed to `on_scroll`")]
     fn on_scroll_wheel(
         self,
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
@@ -1518,13 +1518,16 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
-    /// Set the position in set of this element.
+    /// Set the 1-based position in set of this element (WAI-ARIA `aria-posinset`:
+    /// `1` is the first item; `0` is ignored), converted to AccessKit's 0-based
+    /// `position_in_set`.
     fn aria_position_in_set(mut self, position: usize) -> Self {
         self.interactivity().aria.position_in_set = Some(position);
         self
     }
 
-    /// Set the size of set for this element.
+    /// Set the total number of items in the set held by this container element
+    /// (maps to AccessKit's container-scoped `size_of_set`).
     fn aria_size_of_set(mut self, size: usize) -> Self {
         self.interactivity().aria.size_of_set = Some(size);
         self
@@ -2102,16 +2105,19 @@ impl Element for Div {
             *handle.last_origin.borrow_mut() = bounds.origin - window.element_offset();
         }
         let content_size = if request_layout.child_layout_ids.is_empty() {
+            if let Some(handle) = &self.interactivity.tracked_scroll_handle {
+                handle.0.borrow_mut().child_bounds = ChildBounds::default();
+            }
             bounds.size
         } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
-            let mut state = scroll_handle.0.borrow_mut();
-            state.child_bounds = Vec::with_capacity(request_layout.child_layout_ids.len());
+            let mut children = Vec::with_capacity(request_layout.child_layout_ids.len());
             for child_layout_id in &request_layout.child_layout_ids {
                 let child_bounds = window.layout_bounds(*child_layout_id);
                 child_min = child_min.min(&child_bounds.origin);
                 child_max = child_max.max(&child_bounds.bottom_right());
-                state.child_bounds.push(child_bounds);
+                children.push(child_bounds);
             }
+            scroll_handle.0.borrow_mut().child_bounds = ChildBounds::Explicit(children);
             (child_max - child_min).into()
         } else {
             for child_layout_id in &request_layout.child_layout_ids {
@@ -2534,6 +2540,8 @@ impl Interactivity {
             || self.tracked_focus_handle.is_some()
             || self.hover_style.is_some()
             || self.group_hover_style.is_some()
+            || self.active_style.is_some()
+            || self.group_active_style.is_some()
             || self.hover_listener.is_some()
             || !self.mouse_up_listeners.is_empty()
             || !self.mouse_pressure_listeners.is_empty()
@@ -2712,10 +2720,8 @@ impl Interactivity {
                                             }
 
                                             if let Some(area) = self.window_control {
-                                                window.insert_window_control_hitbox(
-                                                    area,
-                                                    hitbox.clone(),
-                                                );
+                                                window
+                                                    .insert_window_control_hitbox(area, hitbox.id);
                                             }
 
                                             self.paint_mouse_listeners(
@@ -3732,7 +3738,7 @@ impl Interactivity {
         if let Some(level) = self.aria.level {
             node.set_level(level);
         }
-        if let Some(position) = self.aria.position_in_set {
+        if let Some(position) = self.aria.position_in_set.and_then(|p| p.checked_sub(1)) {
             node.set_position_in_set(position);
         }
         if let Some(size) = self.aria.size_of_set {
@@ -4386,10 +4392,101 @@ struct ScrollHandleState {
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
     max_offset: Point<Pixels>,
-    child_bounds: Vec<Bounds<Pixels>>,
+    child_bounds: ChildBounds,
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
     active_item: Option<ScrollActiveItem>,
+}
+
+#[derive(Debug)]
+enum ChildBounds {
+    Explicit(Vec<Bounds<Pixels>>),
+    Uniform(UniformChildBounds),
+}
+
+impl Default for ChildBounds {
+    fn default() -> Self {
+        Self::Explicit(Vec::new())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ViewportEdge {
+    Top,
+    Bottom,
+}
+
+impl ViewportEdge {
+    fn position(self, bounds: &Bounds<Pixels>) -> Pixels {
+        match self {
+            Self::Top => bounds.top(),
+            Self::Bottom => bounds.bottom(),
+        }
+    }
+}
+
+impl ChildBounds {
+    fn len(&self) -> usize {
+        match self {
+            Self::Explicit(children) => children.len(),
+            Self::Uniform(children) => children.count,
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<Bounds<Pixels>> {
+        match self {
+            Self::Explicit(children) => children.get(index).copied(),
+            Self::Uniform(children) => {
+                if index >= children.count {
+                    return None;
+                }
+                let mut bounds = children.first;
+                bounds.origin.y += bounds.size.height * children.flip_index(index);
+                Some(bounds)
+            }
+        }
+    }
+}
+
+impl ScrollHandleState {
+    fn logical_position(&self, edge: ViewportEdge) -> (usize, Pixels) {
+        let viewport = edge.position(&self.bounds);
+        let offset = self.offset.borrow().y;
+        match &self.child_bounds {
+            ChildBounds::Explicit(children) => {
+                let position = viewport - offset;
+                let index = match children.binary_search_by(|bounds| {
+                    if position < bounds.top() {
+                        Ordering::Greater
+                    } else if position > bounds.bottom() {
+                        Ordering::Less
+                    } else {
+                        Ordering::Equal
+                    }
+                }) {
+                    Ok(ix) => ix,
+                    Err(ix) => ix.min(children.len().saturating_sub(1)),
+                };
+                let distance = children.get(index).map_or(Pixels::ZERO, |child| {
+                    edge.position(child) + offset - viewport
+                });
+                (index, distance)
+            }
+            ChildBounds::Uniform(children) => {
+                let rows = children.visible_rows(offset);
+                if rows.is_empty() {
+                    return (0, Pixels::ZERO);
+                }
+                let (row, boundary) = match edge {
+                    ViewportEdge::Top => (rows.start, rows.start),
+                    ViewportEdge::Bottom => (rows.end - 1, rows.end),
+                };
+                let y = boundary as f64 * children.first.size.height.to_f64() + offset.to_f64();
+                let distance = children.first.top() - viewport + Pixels::from(y);
+                (children.flip_index(row), distance)
+            }
+        }
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -4418,6 +4515,10 @@ impl Default for ScrollHandle {
 }
 
 impl ScrollHandle {
+    pub(super) fn set_uniform_children(&self, children: UniformChildBounds) {
+        self.0.borrow_mut().child_bounds = ChildBounds::Uniform(children);
+    }
+
     /// Construct a new scroll handle.
     pub fn new() -> Self {
         Self(Rc::default())
@@ -4435,40 +4536,12 @@ impl ScrollHandle {
 
     /// Get the top child that's scrolled into view.
     pub fn top_item(&self) -> usize {
-        let state = self.0.borrow();
-        let top = state.bounds.top() - state.offset.borrow().y;
-
-        match state.child_bounds.binary_search_by(|bounds| {
-            if top < bounds.top() {
-                Ordering::Greater
-            } else if top > bounds.bottom() {
-                Ordering::Less
-            } else {
-                Ordering::Equal
-            }
-        }) {
-            Ok(ix) => ix,
-            Err(ix) => ix.min(state.child_bounds.len().saturating_sub(1)),
-        }
+        self.logical_scroll_top().0
     }
 
     /// Get the bottom child that's scrolled into view.
     pub fn bottom_item(&self) -> usize {
-        let state = self.0.borrow();
-        let bottom = state.bounds.bottom() - state.offset.borrow().y;
-
-        match state.child_bounds.binary_search_by(|bounds| {
-            if bottom < bounds.top() {
-                Ordering::Greater
-            } else if bottom > bounds.bottom() {
-                Ordering::Less
-            } else {
-                Ordering::Equal
-            }
-        }) {
-            Ok(ix) => ix,
-            Err(ix) => ix.min(state.child_bounds.len().saturating_sub(1)),
-        }
+        self.logical_scroll_bottom().0
     }
 
     /// Return the bounds into which this child is painted
@@ -4478,7 +4551,7 @@ impl ScrollHandle {
 
     /// Get the bounds for a specific child.
     pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> {
-        self.0.borrow().child_bounds.get(ix).cloned()
+        self.0.borrow().child_bounds.get(ix)
     }
 
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
@@ -4567,32 +4640,12 @@ impl ScrollHandle {
 
     /// Get the logical scroll top, based on a child index and a pixel offset.
     pub fn logical_scroll_top(&self) -> (usize, Pixels) {
-        let ix = self.top_item();
-        let state = self.0.borrow();
-
-        if let Some(child_bounds) = state.child_bounds.get(ix) {
-            (
-                ix,
-                child_bounds.top() + state.offset.borrow().y - state.bounds.top(),
-            )
-        } else {
-            (ix, px(0.))
-        }
+        self.0.borrow().logical_position(ViewportEdge::Top)
     }
 
     /// Get the logical scroll bottom, based on a child index and a pixel offset.
     pub fn logical_scroll_bottom(&self) -> (usize, Pixels) {
-        let ix = self.bottom_item();
-        let state = self.0.borrow();
-
-        if let Some(child_bounds) = state.child_bounds.get(ix) {
-            (
-                ix,
-                child_bounds.bottom() + state.offset.borrow().y - state.bounds.bottom(),
-            )
-        } else {
-            (ix, px(0.))
-        }
+        self.0.borrow().logical_position(ViewportEdge::Bottom)
     }
 
     /// Get the count of children for scrollable item.
@@ -5053,12 +5106,33 @@ mod tests {
     }
 
     #[test]
+    fn scroll_handle_resolves_variable_height_children() {
+        let handle = ScrollHandle::new();
+        {
+            let mut state = handle.0.borrow_mut();
+            state.bounds = Bounds::new(point(px(0.), px(10.)), size(px(80.), px(40.)));
+            state.child_bounds = ChildBounds::Explicit(vec![
+                Bounds::new(point(px(0.), px(10.)), size(px(80.), px(10.))),
+                Bounds::new(point(px(0.), px(20.)), size(px(80.), px(30.))),
+                Bounds::new(point(px(0.), px(50.)), size(px(80.), px(20.))),
+            ]);
+        }
+        handle.set_offset(point(px(0.), px(-15.)));
+        assert_eq!(handle.logical_scroll_top(), (1, px(-5.)));
+        assert_eq!(handle.logical_scroll_bottom(), (2, px(5.)));
+        assert_eq!(handle.children_count(), 3);
+    }
+
+    #[test]
     fn scroll_handle_aligns_wide_children_to_left_edge() {
         let handle = ScrollHandle::new();
         {
             let mut state = handle.0.borrow_mut();
             state.bounds = Bounds::new(point(px(0.), px(0.)), size(px(80.), px(20.)));
-            state.child_bounds = vec![Bounds::new(point(px(25.), px(0.)), size(px(200.), px(20.)))];
+            state.child_bounds = ChildBounds::Explicit(vec![Bounds::new(
+                point(px(25.), px(0.)),
+                size(px(200.), px(20.)),
+            )]);
             state.overflow.x = Overflow::Scroll;
             state.active_item = Some(ScrollActiveItem {
                 index: 0,
@@ -5077,7 +5151,10 @@ mod tests {
         {
             let mut state = handle.0.borrow_mut();
             state.bounds = Bounds::new(point(px(0.), px(0.)), size(px(20.), px(80.)));
-            state.child_bounds = vec![Bounds::new(point(px(0.), px(25.)), size(px(20.), px(200.)))];
+            state.child_bounds = ChildBounds::Explicit(vec![Bounds::new(
+                point(px(0.), px(25.)),
+                size(px(20.), px(200.)),
+            )]);
             state.overflow.y = Overflow::Scroll;
             state.active_item = Some(ScrollActiveItem {
                 index: 0,
@@ -5687,6 +5764,41 @@ mod tests {
         assert_eq!(node.numeric_value_step(), Some(1.0));
     }
 
+    #[test]
+    fn test_write_a11y_info_position_and_size_of_set() {
+        let first_item = div()
+            .id("item-1")
+            .role(accesskit::Role::ListItem)
+            .aria_position_in_set(1);
+        let mut first_node = accesskit::Node::new(accesskit::Role::ListItem);
+        first_item.write_a11y_info(&mut first_node);
+        assert_eq!(first_node.position_in_set(), Some(0));
+
+        let third_item = div()
+            .id("item-3")
+            .role(accesskit::Role::ListItem)
+            .aria_position_in_set(3);
+        let mut third_node = accesskit::Node::new(accesskit::Role::ListItem);
+        third_item.write_a11y_info(&mut third_node);
+        assert_eq!(third_node.position_in_set(), Some(2));
+
+        let zero_item = div()
+            .id("item-0")
+            .role(accesskit::Role::ListItem)
+            .aria_position_in_set(0);
+        let mut zero_node = accesskit::Node::new(accesskit::Role::ListItem);
+        zero_item.write_a11y_info(&mut zero_node);
+        assert_eq!(zero_node.position_in_set(), None);
+
+        let list = div()
+            .id("task-list")
+            .role(accesskit::Role::List)
+            .aria_size_of_set(3);
+        let mut list_node = accesskit::Node::new(accesskit::Role::List);
+        list.write_a11y_info(&mut list_node);
+        assert_eq!(list_node.size_of_set(), Some(3));
+    }
+
     /// Two focusable, clickable elements ("a" and "b") used to exercise the
     /// Enter/Space -> synthesized click press/release pairing.
     struct KeyboardActivationTest {
@@ -6278,6 +6390,112 @@ mod tests {
             assert_eq!(handle.max_offset(), point(px(300.), px(300.)));
             assert_eq!(handle.offset(), expected.map(px));
         }
+    }
+
+    #[gpui::test]
+    fn active_styles_apply_to_elements_without_other_mouse_interactivity(cx: &mut TestAppContext) {
+        struct View {
+            element_width: Rc<Cell<Pixels>>,
+            group_width: Rc<Cell<Pixels>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let element_width = self.element_width.clone();
+                let group_width = self.group_width.clone();
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("active-target")
+                            .size(px(10.))
+                            .active(|style| style.size(px(20.)))
+                            .child(canvas(
+                                move |bounds, _, _| element_width.set(bounds.size.width),
+                                |_, _, _, _| {},
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("button")
+                            .group("button")
+                            .size(px(50.))
+                            .on_click(|_, _, _| {})
+                            .child(
+                                div()
+                                    .id("icon")
+                                    .size(px(10.))
+                                    .group_active("button", |style| style.size(px(30.)))
+                                    .child(canvas(
+                                        move |bounds, _, _| group_width.set(bounds.size.width),
+                                        |_, _, _, _| {},
+                                    )),
+                            ),
+                    )
+            }
+        }
+
+        let element_width = Rc::new(Cell::new(px(0.)));
+        let group_width = Rc::new(Cell::new(px(0.)));
+        let window = AnyWindowHandle::from(cx.add_window({
+            let element_width = element_width.clone();
+            let group_width = group_width.clone();
+            move |_, _| View {
+                element_width,
+                group_width,
+            }
+        }));
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let press = |cx: &mut TestAppContext, position: Point<Pixels>| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        let release = |cx: &mut TestAppContext, position: Point<Pixels>| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+
+        // Inside the button, outside both 10px targets.
+        press(cx, point(px(30.), px(30.)));
+        assert_eq!(
+            group_width.get(),
+            px(30.),
+            "group active style while pressed"
+        );
+        release(cx, point(px(30.), px(30.)));
+        assert_eq!(group_width.get(), px(10.));
+
+        press(cx, point(px(5.), px(5.)));
+        assert_eq!(element_width.get(), px(20.), "active style while pressed");
+        release(cx, point(px(5.), px(5.)));
+        assert_eq!(element_width.get(), px(10.));
     }
 
     struct ContentSizedGrid;
